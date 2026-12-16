@@ -10,7 +10,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT_ROOT / ".env")  # real environment variables win over .env
+# override=True: .env wins over variables already in the terminal, so a stale
+# value (e.g. one VS Code copied into the terminal earlier) can't shadow it.
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 PROVIDERS = ("groq", "gemini", "openrouter", "ollama")
 ROLES = ("target", "attacker", "judge", "fixer")

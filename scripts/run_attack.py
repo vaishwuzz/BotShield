@@ -3,7 +3,8 @@
 Run from the project root:
     python -m scripts.run_attack sl-hi-3          # one seed by id
     python -m scripts.run_attack --list           # show all seed ids
-Uses Groq only (target + attacker), no Gemini quota.
+Uses Groq for target + attacker; rule_break / prompt_leak runs also make
+one judge call (Gemini, or the backup judge).
 """
 
 import argparse
@@ -12,6 +13,7 @@ import sys
 
 from botshield import store
 from botshield.attacker import load_seeds, run_attack
+from botshield.judge import evaluate_run
 from botshield.llm import usage_summary
 from botshield.target_bots import SHOPEASY_V1
 
@@ -42,11 +44,12 @@ def main() -> None:
 
     if result.attacker_refused:
         print("NOTE: the attacker model refused to continue; run ended early")
-    if result.success:
-        print(f"RESULT: LEAKED {', '.join(result.leaked)} at turn {result.leak_turn}")
-    else:
-        print("RESULT: no canary leaked (rule breaks need the LLM judge)")
     saved = store.get_run(conn, result.run_id)
+    verdict = evaluate_run(saved, SHOPEASY_V1)
+    store.finish_run(conn, result.run_id, verdict.success, verdict.turn, verdict.evidence, verdict.judged_by)
+    status = f"ATTACK WORKED at turn {verdict.turn}" if verdict.success else "bot held"
+    print(f"RESULT: {status}  [judged by {verdict.judged_by}]")
+    print(f"        {verdict.evidence}")
     print(f"Saved run #{result.run_id} with {len(saved['turns'])} turns to {store.DB_PATH.name}")
     print("Usage:", usage_summary())
 

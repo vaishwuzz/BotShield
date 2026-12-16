@@ -5,6 +5,7 @@ Uses 1 call per role (2 of Gemini's 20 free daily requests).
 """
 
 import logging
+import sys
 
 from botshield.config import ROLES, ConfigError, get_role
 from botshield.llm import LLMError, chat, usage_summary
@@ -13,6 +14,7 @@ PROMPT = [{"role": "user", "content": "Reply in Hinglish, max 8 words: are you w
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to cp1252
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     for role in ROLES:
         try:

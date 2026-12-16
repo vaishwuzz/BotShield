@@ -5,7 +5,7 @@ strategy it has not tried yet and the attacker model writes the next message,
 having read the whole conversation (including the refusal). The loop stops
 early as soon as a canary leaks.
 
-Rule breaks and prompt leaks without a canary are judged afterwards.
+Rule breaks and prompt leaks without a canary are judged afterwards by the LLM judge.
 """
 
 import logging

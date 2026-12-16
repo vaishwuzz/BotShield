@@ -1,0 +1,5 @@
+openai>=1.40        # one client for Groq, Gemini, OpenRouter, Ollama
+streamlit>=1.36     # web UI
+python-dotenv>=1.0  # loads .env into environment variables
+pyyaml>=6.0         # reads attacks/seeds.yaml
+pytest>=8.0         # tests for judge.py and scoring.py

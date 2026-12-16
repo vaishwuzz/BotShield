@@ -96,6 +96,11 @@ def finish_run(
         )
 
 
+def set_scan_score(conn: sqlite3.Connection, scan_id: int, score: float) -> None:
+    with conn:
+        conn.execute("UPDATE scans SET score = ? WHERE id = ?", (score, scan_id))
+
+
 def get_run(conn: sqlite3.Connection, run_id: int) -> dict:
     """One run with its turns, as plain dicts."""
     run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()

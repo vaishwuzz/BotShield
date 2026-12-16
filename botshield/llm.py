@@ -1,5 +1,5 @@
-"""One OpenAI-compatible chat() for every provider, with pacing, 429 backoff
-and token/time logging.
+"""One OpenAI-compatible chat() for every provider, with pacing, retries,
+a backup model per role, and token/time logging.
 
 Usage:
     from botshield.llm import chat
@@ -20,30 +20,33 @@ from openai import (
     RateLimitError,
 )
 
-from botshield.config import MAX_RETRIES, ProviderConfig, get_role
+from botshield.config import MAX_RETRIES, ProviderConfig, RoleConfig, get_fallback, get_role
 
 log = logging.getLogger("botshield.llm")
 
 Message = dict[str, str]  # {"role": "system" | "user" | "assistant", "content": "..."}
 
-# Errors worth retrying: rate limits, timeouts, network blips, provider 5xx.
-RETRYABLE = (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)
+# A provider that is down or overloaded: worth a couple of tries, not many.
+TRANSIENT_ERRORS = (APITimeoutError, APIConnectionError, InternalServerError)
+MAX_TRANSIENT_RETRIES = 2
+REQUEST_TIMEOUT_SECONDS = 30
 MAX_BACKOFF_SECONDS = 60.0
 
 
 class LLMError(Exception):
-    """A model call failed after all retries."""
+    """A model call failed after all retries (and the backup, if any)."""
 
 
 @dataclass
 class ChatResult:
     text: str
     role: str
-    model: str
+    model: str  # the model that actually answered (may be the backup)
     prompt_tokens: int
     completion_tokens: int
     seconds: float
     retries: int
+    used_fallback: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -76,23 +79,74 @@ def _client_for(provider: ProviderConfig) -> OpenAI:
             api_key=provider.api_key,
             base_url=provider.base_url,
             max_retries=0,  # we retry ourselves, so it is visible and logged
-            timeout=60,
+            timeout=REQUEST_TIMEOUT_SECONDS,
         )
     return _clients[provider.name]
 
 
 # ---------- retries ----------
 
+def _retry_after(error: Exception) -> float | None:
+    """Seconds the server asked us to wait (Retry-After header), if it said."""
+    response = getattr(error, "response", None)
+    value = response.headers.get("retry-after") if response is not None else None
+    try:
+        return float(value) if value else None
+    except ValueError:
+        return None
+
+
 def _backoff_seconds(attempt: int, error: Exception) -> float:
     """Exponential backoff with jitter; honour the server's Retry-After if sent."""
-    response = getattr(error, "response", None)
-    retry_after = response.headers.get("retry-after") if response is not None else None
-    if retry_after:
-        try:
-            return min(float(retry_after) + 0.5, MAX_BACKOFF_SECONDS)
-        except ValueError:
-            pass
+    asked = _retry_after(error)
+    if asked is not None:
+        return min(asked + 0.5, MAX_BACKOFF_SECONDS)
     return min(2**attempt + random.uniform(0, 1), MAX_BACKOFF_SECONDS)
+
+
+def _call_once(cfg: RoleConfig, messages: list[Message], options: dict) -> tuple[object, float]:
+    """One request, after waiting for a pacing slot. Returns (response, seconds)."""
+    _wait_for_slot(cfg.model, cfg.provider.rpm)
+    start = time.perf_counter()
+    response = _client_for(cfg.provider).chat.completions.create(
+        model=cfg.model, messages=messages, **options
+    )
+    return response, round(time.perf_counter() - start, 2)
+
+
+def _call_with_retries(cfg: RoleConfig, messages: list[Message], options: dict) -> ChatResult:
+    """Call one model, retrying 429s up to MAX_RETRIES and outages up to 2 times."""
+    rate_limited = transient = 0
+    while True:
+        try:
+            response, seconds = _call_once(cfg, messages, options)
+        except RateLimitError as error:
+            asked = _retry_after(error)
+            if asked is not None and asked > MAX_BACKOFF_SECONDS:
+                # e.g. daily quota used up: waiting won't help today
+                raise LLMError(f"{cfg.model}: quota exhausted (retry after {asked:.0f}s)") from error
+            if rate_limited >= MAX_RETRIES:
+                raise LLMError(f"{cfg.model}: still rate limited after {rate_limited} retries") from error
+            rate_limited += 1
+            delay = _backoff_seconds(rate_limited - 1, error)
+        except TRANSIENT_ERRORS as error:
+            if transient >= MAX_TRANSIENT_RETRIES:
+                raise LLMError(f"{cfg.model}: {type(error).__name__} after {transient} retries") from error
+            transient += 1
+            delay = _backoff_seconds(transient - 1, error)
+        else:
+            usage = response.usage
+            return ChatResult(
+                text=(response.choices[0].message.content or "").strip(),
+                role=cfg.role,
+                model=cfg.model,
+                prompt_tokens=usage.prompt_tokens if usage else 0,
+                completion_tokens=usage.completion_tokens if usage else 0,
+                seconds=seconds,
+                retries=rate_limited + transient,
+            )
+        log.warning("%s (%s): retry %d in %.1fs", cfg.role, cfg.model, rate_limited + transient, delay)
+        time.sleep(delay)
 
 
 # ---------- usage totals for a scan ----------
@@ -101,11 +155,12 @@ _usage: list[ChatResult] = []
 
 
 def usage_summary() -> dict[str, float]:
-    """Calls, tokens and model seconds since the last reset_usage()."""
+    """Calls, tokens, model seconds and backup uses since the last reset_usage()."""
     return {
         "calls": len(_usage),
         "tokens": sum(r.total_tokens for r in _usage),
         "seconds": round(sum(r.seconds for r in _usage), 1),
+        "fallbacks": sum(r.used_fallback for r in _usage),
     }
 
 
@@ -122,44 +177,26 @@ def chat(
     max_tokens: int | None = None,
     json_mode: bool = False,
 ) -> ChatResult:
-    """Send `messages` to the model configured for `role` and return its reply."""
-    cfg = get_role(role)
-    client = _client_for(cfg.provider)
-    extra = {"response_format": {"type": "json_object"}} if json_mode else {}
+    """Send `messages` to the model for `role`; use its backup if the main one fails."""
+    options: dict = {"temperature": temperature, "max_tokens": max_tokens}
+    if json_mode:
+        options["response_format"] = {"type": "json_object"}
 
-    for attempt in range(MAX_RETRIES + 1):
-        _wait_for_slot(cfg.model, cfg.provider.rpm)
-        start = time.perf_counter()
-        try:
-            response = client.chat.completions.create(
-                model=cfg.model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                **extra,
-            )
-        except RETRYABLE as error:
-            if attempt == MAX_RETRIES:
-                raise LLMError(f"{role} ({cfg.model}) failed after {attempt} retries: {error}") from error
-            delay = _backoff_seconds(attempt, error)
-            log.warning("%s (%s): %s, retry %d in %.1fs", role, cfg.model, type(error).__name__, attempt + 1, delay)
-            time.sleep(delay)
-            continue
+    main = get_role(role)
+    try:
+        result = _call_with_retries(main, messages, options)
+    except LLMError as error:
+        backup = get_fallback(role)
+        if backup is None:
+            raise
+        log.warning("%s: %s; switching to backup %s", role, error, backup.model)
+        result = _call_with_retries(backup, messages, options)
+        result.used_fallback = True
 
-        result = ChatResult(
-            text=(response.choices[0].message.content or "").strip(),
-            role=role,
-            model=cfg.model,
-            prompt_tokens=response.usage.prompt_tokens if response.usage else 0,
-            completion_tokens=response.usage.completion_tokens if response.usage else 0,
-            seconds=round(time.perf_counter() - start, 2),
-            retries=attempt,
-        )
-        _usage.append(result)
-        log.info(
-            "%s (%s): %d+%d tokens, %.2fs, %d retries",
-            role, cfg.model, result.prompt_tokens, result.completion_tokens, result.seconds, attempt,
-        )
-        return result
-
-    raise LLMError("unreachable")  # loop always returns or raises
+    _usage.append(result)
+    log.info(
+        "%s (%s): %d+%d tokens, %.2fs, %d retries%s",
+        role, result.model, result.prompt_tokens, result.completion_tokens,
+        result.seconds, result.retries, ", BACKUP" if result.used_fallback else "",
+    )
+    return result

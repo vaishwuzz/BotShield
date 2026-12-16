@@ -96,6 +96,9 @@ def get_fallback(role: str) -> RoleConfig | None:
     return RoleConfig(role=role, model=model, provider=provider)
 
 
+DB_PATH = PROJECT_ROOT / os.getenv("DB_PATH", "data/botshield.db")
+SEEDS_PATH = PROJECT_ROOT / "botshield" / "attacks" / "seeds.yaml"
+
 QUICK_SCAN_RUNS = _int_setting("QUICK_SCAN_RUNS", 12)
 MAX_TURNS = _int_setting("MAX_TURNS", 4)
 MAX_RETRIES = _int_setting("MAX_RETRIES", 5)
